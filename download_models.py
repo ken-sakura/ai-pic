@@ -2,7 +2,7 @@
 """
 download_models.py
 Stable Diffusion モデルおよび VAE を Hugging Face Hub からローカルキャッシュにダウンロード・検証するスクリプト。
-オフライン実行（generate.py / generate_background.py）の前に実行してモデルを準備します。
+オフライン実行（generate.py）の前に実行してモデルを準備します。
 """
 
 import argparse
@@ -80,7 +80,6 @@ def main():
     print(" All required models are ready for offline inference!")
     print(" You can now run:")
     print("   python generate.py")
-    print("   python generate_background.py")
     print("==================================================")
 
 

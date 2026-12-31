@@ -1,210 +1,315 @@
 #!/usr/bin/env python3
 """
 generate.py
-Stable Diffusion (AnyLoRA + SD-VAE) を用いたローカル完結型のバッチ画像生成スクリプト。
-構造化 JSON、または従来のフラットな JSON リストに基づいて複数の画像生成タスクを連続実行します。
+Stable Diffusion (DreamShaper 8 + SD-VAE) を用いたローカル完結型の単一画像生成スクリプト。
+configs/task.json に記述された「絵の設計書」および実行設定を読み込み、1枚の画像を生成します。
+コマンドライン引数は使用しません。
 """
 
-import argparse
 import gc
 import json
 import os
+import random
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-# 完全にローカルキャッシュ・ローカルファイルのみを参照するようオフラインモードを設定
-os.environ["HF_HUB_OFFLINE"] = "1"
-os.environ["TRANSFORMERS_OFFLINE"] = "1"
-
-import torch
-from diffusers import AutoencoderKL, EulerAncestralDiscreteScheduler, StableDiffusionPipeline
-
-# パス定義
+# パス・デフォルト定義
 BASE_DIR = Path(__file__).resolve().parent
-DEFAULT_CONFIG_PATH = BASE_DIR / "configs" / "tasks.json"
-FALLBACK_CONFIG_PATH = BASE_DIR / "tasks.json"
-DEFAULT_OUTPUT_DIR = BASE_DIR / "outputs"
+CONFIG_PATH = BASE_DIR / "configs" / "task.json"
 
-MODEL_ID = "Lykon/dreamshaper-8"
-VAE_ID = "stabilityai/sd-vae-ft-mse"
-
-
-def resolve_task_file(user_path: str = None) -> Path:
-    """指定されたタスクファイルパス、またはデフォルトパスを解決する"""
-    if user_path:
-        p = Path(user_path)
-        if not p.is_absolute():
-            if p.exists():
-                return p
-            p_base = BASE_DIR / user_path
-            if p_base.exists():
-                return p_base
-            p_config = BASE_DIR / "configs" / user_path
-            if p_config.exists():
-                return p_config
-        return p
-
-    if DEFAULT_CONFIG_PATH.exists():
-        return DEFAULT_CONFIG_PATH
-    if FALLBACK_CONFIG_PATH.exists():
-        return FALLBACK_CONFIG_PATH
-    return DEFAULT_CONFIG_PATH
+DEFAULT_OUTPUT_DIR = "outputs"
+DEFAULT_MODEL_ID = "Lykon/dreamshaper-8"
+DEFAULT_VAE_ID = "stabilityai/sd-vae-ft-mse"
+VALID_DEVICES = ("auto", "cuda", "cpu")
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description="Generate images using Stable Diffusion based on a JSON task configuration file."
-    )
-    parser.add_argument(
-        "task_file",
-        nargs="?",
-        default=None,
-        help="Path to the task JSON file (default: configs/tasks.json)",
-    )
-    parser.add_argument(
-        "-f",
-        "--config",
-        "--task-file",
-        dest="task_file_opt",
-        default=None,
-        help="Path to the task JSON file (flag option)",
-    )
-    parser.add_argument(
-        "-o",
-        "--output-dir",
-        default=str(DEFAULT_OUTPUT_DIR),
-        help=f"Directory to save output images (default: {DEFAULT_OUTPUT_DIR})",
-    )
-    parser.add_argument(
-        "--device",
-        choices=["cuda", "cpu", "auto"],
-        default="auto",
-        help="Device to run inference on (default: auto)",
-    )
-    return parser.parse_args()
+def _is_negative_key(key: str) -> bool:
+    """キー名がネガティブプロンプト用かどうかを判定する"""
+    lower = key.lower()
+    return lower == "negative" or lower.startswith("negative_") or lower.endswith("_negative")
 
 
-def build_prompts_from_task(raw_data: Any) -> List[Dict[str, Any]]:
+def collect_prompt_tokens(
+    node: Any,
+    positive_tokens: List[str],
+    negative_tokens: List[str],
+    is_negative: bool = False,
+    path: str = "design",
+) -> None:
     """
-    JSON データから正規化されたタスクリストを生成する。
-    従来のフラットなリスト形式と、モジュール構造化形式の両方に対応。
+    設計書ノードを再帰的に走査し、ポジティブ／ネガティブのトークンを記述順に収集する。
+    - '_' で始まるキーは人間用メモ・注釈として無視
+    - 'negative', 'negative_*', '*_negative' キー配下はネガティブプロンプトへ振り分け
+    - 文字列・文字列配列・ネストされたオブジェクトを柔軟にサポート
     """
-    # 従来の形式: 最上位がリストの場合
-    if isinstance(raw_data, list):
-        return raw_data
+    if node is None:
+        return
 
-    # 構造化形式: 最上位がオブジェクトで 'tasks' キーを含む場合
-    if isinstance(raw_data, dict) and "tasks" in raw_data:
-        common_base = raw_data.get("common_base", {})
-        char_settings = raw_data.get("character_settings", {})
-        bg_settings = raw_data.get("background_setting", {})
+    if isinstance(node, str):
+        token = node.strip()
+        if token:
+            if is_negative:
+                negative_tokens.append(token)
+            else:
+                positive_tokens.append(token)
+        return
 
-        # 共通ポジティブブロックの組み立て
-        pos_base_parts = [
-            common_base.get("positive_anatomy"),
-            char_settings.get("subject"),
-            char_settings.get("face_hair"),
-            char_settings.get("armor_body"),
-            bg_settings.get("positive"),
-        ]
-        base_pos_tokens = [p.strip() for p in pos_base_parts if p and str(p).strip()]
+    if isinstance(node, list):
+        for idx, item in enumerate(node):
+            collect_prompt_tokens(
+                item,
+                positive_tokens,
+                negative_tokens,
+                is_negative=is_negative,
+                path=f"{path}[{idx}]",
+            )
+        return
 
-        # 共通ネガティブブロックの組み立て
-        neg_base_parts = [
-            common_base.get("negative_anatomy"),
-            char_settings.get("negative_armor"),
-            bg_settings.get("negative"),
-        ]
-        base_neg_tokens = [p.strip() for p in neg_base_parts if p and str(p).strip()]
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if not isinstance(key, str):
+                raise ValueError(f"Expected string key at '{path}', got {type(key).__name__}.")
+            if key.startswith("_"):
+                continue
+            next_is_negative = is_negative or _is_negative_key(key)
+            collect_prompt_tokens(
+                value,
+                positive_tokens,
+                negative_tokens,
+                is_negative=next_is_negative,
+                path=f"{path}.{key}",
+            )
+        return
 
-        normalized_tasks = []
-        for task in raw_data["tasks"]:
-            current = dict(task)
-
-            # ポーズ・表情情報の結合
-            pose_obj = current.get("pose", {})
-            task_pos_parts = []
-            if isinstance(pose_obj, dict):
-                if pose_obj.get("action"):
-                    task_pos_parts.append(pose_obj["action"].strip())
-                if pose_obj.get("expression"):
-                    task_pos_parts.append(pose_obj["expression"].strip())
-            elif isinstance(pose_obj, str) and pose_obj.strip():
-                task_pos_parts.append(pose_obj.strip())
-
-            # 既存の 'prompt' が直接指定されている場合も拾う
-            if current.get("prompt"):
-                task_pos_parts.append(current["prompt"].strip())
-
-            # 全ポジティブ要素を結合
-            full_pos_list = base_pos_tokens + task_pos_parts
-            current["prompt"] = ", ".join(full_pos_list)
-
-            # 個別ネガティブの結合
-            task_neg_parts = []
-            if current.get("custom_negative"):
-                task_neg_parts.append(current["custom_negative"].strip())
-            if current.get("negative_prompt"):
-                task_neg_parts.append(current["negative_prompt"].strip())
-
-            full_neg_list = base_neg_tokens + task_neg_parts
-            current["negative_prompt"] = ", ".join(full_neg_list) if full_neg_list else None
-
-            normalized_tasks.append(current)
-
-        return normalized_tasks
-
-    raise ValueError("Invalid JSON format. Expected a list of tasks or an object with a 'tasks' array.")
+    raise ValueError(
+        f"Unsupported value type at '{path}': expected string, list, object, or null, got {type(node).__name__}."
+    )
 
 
-def main():
-    args = parse_args()
-    task_file_path = resolve_task_file(args.task_file_opt or args.task_file)
+def _validate_positive_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"'{field_name}' must be a positive integer, got {value!r}.")
+    return value
 
-    if not task_file_path.is_file():
-        print(f"[Error] Task configuration file '{task_file_path}' does not exist.", file=sys.stderr)
-        print("Please check the path or ensure configs/tasks.json exists.", file=sys.stderr)
+
+def _validate_non_negative_number(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        raise ValueError(f"'{field_name}' must be a non-negative number, got {value!r}.")
+    return float(value)
+
+
+def _validate_seed(value: Any) -> Optional[int]:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"'generation.seed' must be an integer (-1 for random) or null, got {value!r}.")
+    if value == -1:
+        return None
+    if value < 0:
+        raise ValueError(f"'generation.seed' must be >= 0 or -1 for random, got {value!r}.")
+    return value
+
+
+def resolve_seed(seed: Optional[int]) -> Tuple[int, bool]:
+    """シード値を解決する。未指定/ランダム時は実シードを発番して返す。"""
+    if seed is None:
+        return random.SystemRandom().randrange(0, 2**32), True
+    return seed, False
+
+
+def parse_task_config(raw_data: Any) -> Dict[str, Any]:
+    """
+    configs/task.json の内容を検証し、単一画像生成用の正規化済み設定を返す。
+    """
+    if isinstance(raw_data, list) or (isinstance(raw_data, dict) and "tasks" in raw_data):
+        raise ValueError(
+            "Multiple-task format is no longer supported. "
+            "Define a single image configuration (runtime / generation / design) in configs/task.json."
+        )
+
+    if not isinstance(raw_data, dict):
+        raise ValueError("Invalid JSON format. Top-level value must be a JSON object.")
+
+    # runtime セクションの解析
+    runtime_raw = raw_data.get("runtime", {})
+    if runtime_raw is None:
+        runtime_raw = {}
+    if not isinstance(runtime_raw, dict):
+        raise ValueError("'runtime' section must be a JSON object.")
+
+    device = runtime_raw.get("device", "auto")
+    if device not in VALID_DEVICES:
+        raise ValueError(f"'runtime.device' must be one of {VALID_DEVICES}, got {device!r}.")
+
+    output_dir_raw = runtime_raw.get("output_dir", DEFAULT_OUTPUT_DIR)
+    if not isinstance(output_dir_raw, str) or not output_dir_raw.strip():
+        raise ValueError("'runtime.output_dir' must be a non-empty string.")
+    output_dir_path = Path(output_dir_raw.strip())
+    if not output_dir_path.is_absolute():
+        output_dir_path = BASE_DIR / output_dir_path
+
+    output_file_raw = runtime_raw.get("output_file")
+    if output_file_raw is None:
+        output_file: Optional[str] = None
+    elif isinstance(output_file_raw, str):
+        output_file = output_file_raw.strip() or None
+    else:
+        raise ValueError("'runtime.output_file' must be a string or null.")
+
+    model_id_raw = runtime_raw.get("model_id", DEFAULT_MODEL_ID)
+    if not isinstance(model_id_raw, str) or not model_id_raw.strip():
+        raise ValueError("'runtime.model_id' must be a non-empty string.")
+    model_id = model_id_raw.strip()
+
+    if "vae_id" in runtime_raw:
+        vae_id_raw = runtime_raw["vae_id"]
+        if vae_id_raw is None:
+            vae_id: Optional[str] = None
+        elif isinstance(vae_id_raw, str):
+            vae_id = vae_id_raw.strip() or None
+        else:
+            raise ValueError("'runtime.vae_id' must be a string or null.")
+    else:
+        vae_id = DEFAULT_VAE_ID
+
+    # generation セクションの解析
+    generation_raw = raw_data.get("generation", {})
+    if generation_raw is None:
+        generation_raw = {}
+    if not isinstance(generation_raw, dict):
+        raise ValueError("'generation' section must be a JSON object.")
+
+    width = _validate_positive_int(generation_raw.get("width", 512), "generation.width")
+    height = _validate_positive_int(generation_raw.get("height", 912), "generation.height")
+    steps = _validate_positive_int(generation_raw.get("steps", 28), "generation.steps")
+    guidance_scale = _validate_non_negative_number(
+        generation_raw.get("guidance_scale", 8.0),
+        "generation.guidance_scale",
+    )
+    seed = _validate_seed(generation_raw.get("seed", -1))
+
+    # design セクションおよびフラット形式プロンプトの収集
+    positive_tokens: List[str] = []
+    negative_tokens: List[str] = []
+
+    if "design" in raw_data and raw_data["design"] is not None:
+        collect_prompt_tokens(raw_data["design"], positive_tokens, negative_tokens, is_negative=False, path="design")
+
+    if "prompt" in raw_data and raw_data["prompt"] is not None:
+        collect_prompt_tokens(raw_data["prompt"], positive_tokens, negative_tokens, is_negative=False, path="prompt")
+
+    if "negative_prompt" in raw_data and raw_data["negative_prompt"] is not None:
+        collect_prompt_tokens(
+            raw_data["negative_prompt"],
+            positive_tokens,
+            negative_tokens,
+            is_negative=True,
+            path="negative_prompt",
+        )
+
+    if not positive_tokens:
+        raise ValueError("No positive prompt found. Define prompts under 'design' (or 'prompt').")
+
+    return {
+        "runtime": {
+            "device": device,
+            "output_dir": output_dir_path,
+            "output_file": output_file,
+            "model_id": model_id,
+            "vae_id": vae_id,
+        },
+        "generation": {
+            "width": width,
+            "height": height,
+            "steps": steps,
+            "guidance_scale": guidance_scale,
+            "seed": seed,
+        },
+        "prompt": ", ".join(positive_tokens),
+        "negative_prompt": ", ".join(negative_tokens) if negative_tokens else None,
+    }
+
+
+def main() -> None:
+    if len(sys.argv) > 1:
+        print("[Error] generate.py does not accept command-line arguments.", file=sys.stderr)
+        print(f"Edit '{CONFIG_PATH}' and run:\n  python generate.py", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Loading task configuration from: {task_file_path}")
-    with open(task_file_path, "r", encoding="utf-8") as f:
-        raw_config = json.load(f)
+    if not CONFIG_PATH.is_file():
+        print(f"[Error] Configuration file '{CONFIG_PATH}' does not exist.", file=sys.stderr)
+        print("Please create configs/task.json before running generate.py.", file=sys.stderr)
+        sys.exit(1)
 
+    print(f"Loading configuration from: {CONFIG_PATH}")
     try:
-        tasks = build_prompts_from_task(raw_config)
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            raw_config = json.load(f)
+        config = parse_task_config(raw_config)
     except Exception as e:
-        print(f"[Error] Failed to parse tasks: {e}", file=sys.stderr)
+        print(f"[Error] Failed to load or parse '{CONFIG_PATH}': {e}", file=sys.stderr)
         sys.exit(1)
 
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    runtime = config["runtime"]
+    generation = config["generation"]
+    actual_seed, is_random_seed = resolve_seed(generation["seed"])
+
+    output_filename = runtime["output_file"] or f"image_seed{actual_seed}.png"
+    save_path = runtime["output_dir"] / output_filename
+
+    print("\n--- Generation Settings ---")
+    print(f"Model      : {runtime['model_id']}")
+    print(f"VAE        : {runtime['vae_id'] or '(built-in)'}")
+    print(
+        f"Parameters : {generation['width']}x{generation['height']} | "
+        f"Steps: {generation['steps']} | Scale: {generation['guidance_scale']} | "
+        f"Seed: {actual_seed}{' (random)' if is_random_seed else ''}"
+    )
+    print(f"Output     : {save_path}")
+    print(f"\nPositive Prompt:\n  {config['prompt']}")
+    print(f"\nNegative Prompt:\n  {config['negative_prompt'] or '(none)'}")
+    print("---------------------------\n")
+
+    # 完全にローカルキャッシュ・ローカルファイルのみを参照するようオフラインモードを設定
+    os.environ["HF_HUB_OFFLINE"] = "1"
+    os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    import torch
+    from diffusers import AutoencoderKL, EulerAncestralDiscreteScheduler, StableDiffusionPipeline
 
     # デバイスおよびデータ型の決定
-    if args.device == "auto":
+    if runtime["device"] == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     else:
-        device = args.device
+        device = runtime["device"]
 
     dtype = torch.float16 if device == "cuda" else torch.float32
     print(f"Execution Device : {device.upper()} (dtype: {dtype})")
     print("Model Mode       : Strictly Local Cache Only (Offline Mode)")
 
     try:
-        print(f"Loading VAE ({VAE_ID})...")
-        vae = AutoencoderKL.from_pretrained(
-            VAE_ID,
-            torch_dtype=dtype,
-            local_files_only=True,
-        )
+        vae = None
+        if runtime["vae_id"]:
+            print(f"Loading VAE ({runtime['vae_id']})...")
+            vae = AutoencoderKL.from_pretrained(
+                runtime["vae_id"],
+                torch_dtype=dtype,
+                local_files_only=True,
+            )
 
-        print(f"Loading Pipeline ({MODEL_ID})...")
+        print(f"Loading Pipeline ({runtime['model_id']})...")
+        pipeline_kwargs: Dict[str, Any] = {
+            "torch_dtype": dtype,
+            "safety_checker": None,
+            "local_files_only": True,
+        }
+        if vae is not None:
+            pipeline_kwargs["vae"] = vae
+
         pipe = StableDiffusionPipeline.from_pretrained(
-            MODEL_ID,
-            vae=vae,
-            torch_dtype=dtype,
-            safety_checker=None,
-            local_files_only=True,
+            runtime["model_id"],
+            **pipeline_kwargs,
         )
     except Exception as e:
         print(f"\n[Error] Failed to load local model: {e}", file=sys.stderr)
@@ -217,44 +322,28 @@ def main():
     pipe.enable_attention_slicing()
     pipe.to(device)
 
-    print(f"\nLoaded {len(tasks)} task(s). Starting generation...")
+    print("\nGenerating image...")
+    generator = torch.Generator(device).manual_seed(actual_seed)
 
-    for i, task in enumerate(tasks, 1):
-        task_id = task.get("id", f"task_{i}")
-        print(f"\n[{i}/{len(tasks)}] Generating: {task_id}")
+    image = pipe(
+        prompt=config["prompt"],
+        negative_prompt=config["negative_prompt"],
+        width=generation["width"],
+        height=generation["height"],
+        num_inference_steps=generation["steps"],
+        guidance_scale=generation["guidance_scale"],
+        generator=generator,
+    ).images[0]
 
-        width = task.get("width", 512)
-        height = task.get("height", 912)
-        steps = task.get("steps", 28)
-        scale = task.get("guidance_scale", 8.0)
-        seed = task.get("seed", -1)
+    save_path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(save_path)
 
-        print(f"       Size: {width}x{height} | Steps: {steps} | Scale: {scale} | Seed: {seed}")
-        print(f"       Prompt Preview : {task['prompt'][:80]}...")
+    # メモリ解放
+    gc.collect()
+    if device == "cuda":
+        torch.cuda.empty_cache()
 
-        generator = torch.Generator(device).manual_seed(seed) if seed != -1 else None
-
-        image = pipe(
-            prompt=task["prompt"],
-            negative_prompt=task.get("negative_prompt"),
-            width=width,
-            height=height,
-            num_inference_steps=steps,
-            guidance_scale=scale,
-            generator=generator,
-        ).images[0]
-
-        output_filename = task.get("output_file", f"image_{i}.png")
-        save_path = output_dir / output_filename
-        image.save(save_path)
-        print(f"Saved -> {save_path}")
-
-        # メモリ解放
-        gc.collect()
-        if device == "cuda":
-            torch.cuda.empty_cache()
-
-    print("\n✓ All tasks completed successfully.")
+    print(f"\n✓ Image generated successfully -> {save_path} (seed: {actual_seed})")
 
 
 if __name__ == "__main__":
